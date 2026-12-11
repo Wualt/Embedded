@@ -1,36 +1,134 @@
-name: CI/CD Pipeline
+name: Firmware CI/CD
 
 on:
   push:
     branches: [dev, master, prod]
   pull_request:
     branches: [dev, master, prod]
+  workflow_dispatch:
+
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+  SRC_DIRS: ${{ vars.FIRMWARE_SRC_DIRS || 'src' }}
+  BUILD_DIR: ${{ vars.FIRMWARE_BUILD_DIR || 'build' }}
+  FIRMWARE_NAME: ${{ vars.FIRMWARE_NAME || github.event.repository.name }}
 
 jobs:
-  ci-check:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.env.outputs.environment }}
+      deploy: ${{ steps.env.outputs.deploy }}
+    steps:
+      - id: env
+        run: |
+          case "$GITHUB_REF_NAME" in
+            dev)  ENV=dev ;;
+            prod) ENV=prod ;;
+            *)    ENV=none ;;
+          esac
+          DEPLOY=false
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" && "$ENV" != "none" ]]; then DEPLOY=true; fi
+          echo "environment=$ENV" >> "$GITHUB_OUTPUT"
+          echo "deploy=$DEPLOY"   >> "$GITHUB_OUTPUT"
+
+  static-analysis:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify Build
-        run: echo "CI check passed on branch: ${{ github.ref_name }}"
+      - run: sudo apt-get update && sudo apt-get install -y cppcheck
+      - name: cppcheck
+        run: |
+          cppcheck --enable=warning,performance,portability \
+                   --error-exitcode=1 --inline-suppr \
+                   --suppress=missingIncludeSystem \
+                   --std=c11 -q $SRC_DIRS
 
-  deploy-dev:
-    needs: ci-check
-    if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
+  unit-tests:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "Deploying Dev environment..."
+      - uses: actions/checkout@v4
+      - name: Host unit tests
+        run: |
+          if make -n test >/dev/null 2>&1; then
+            make test
+          else
+            echo "::notice::No 'test' target in Makefile — skipping unit tests"
+          fi
 
-  deploy-master:
-    needs: ci-check
-    if: github.ref == 'refs/heads/master' && github.event_name == 'push'
+  build:
+    needs: [static-analysis, unit-tests]
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - run: echo "Deploying Master/Staging environment..."
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
 
-  deploy-prod:
-    needs: ci-check
-    if: github.ref == 'refs/heads/prod' && github.event_name == 'push'
+      - name: Install ARM toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi make
+          arm-none-eabi-gcc --version
+
+      - id: version
+        run: echo "version=$(git describe --tags --always --dirty)" >> "$GITHUB_OUTPUT"
+
+      - name: Build firmware
+        env:
+          FW_VERSION: ${{ steps.version.outputs.version }}
+        run: ${{ vars.FIRMWARE_BUILD_CMD || 'make -j$(nproc)' }}
+
+      - name: Collect images and checksums
+        run: |
+          mkdir -p dist
+          find "$BUILD_DIR" -maxdepth 3 -type f \
+            \( -name '*.bin' -o -name '*.hex' -o -name '*.elf' -o -name '*.map' \) \
+            -exec cp {} dist/ \;
+          if [ -z "$(ls -A dist)" ]; then
+            echo "::error::No firmware images found in '$BUILD_DIR'"; exit 1
+          fi
+          arm-none-eabi-size dist/*.elf 2>/dev/null || true
+          (cd dist && sha256sum * > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ github.sha }}
+          path: dist/
+          retention-days: 30
+
+  publish:
+    needs: [setup, build]
+    if: needs.setup.outputs.deploy == 'true'
     runs-on: ubuntu-latest
+    environment: ${{ needs.setup.outputs.environment }}
+    env:
+      ENVIRONMENT: ${{ needs.setup.outputs.environment }}
+      VERSION: ${{ needs.build.outputs.version }}
+      FIRMWARE_BUCKET: ${{ vars.FIRMWARE_S3_BUCKET }}
     steps:
-      - run: echo "Deploying prod environment..."
+      - uses: actions/download-artifact@v4
+        with:
+          name: firmware-${{ github.sha }}
+          path: dist
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload firmware to S3
+        run: |
+          DEST="s3://$FIRMWARE_BUCKET/$FIRMWARE_NAME/$ENVIRONMENT"
+          aws s3 cp dist "$DEST/$VERSION/" --recursive
+          aws s3 sync dist "$DEST/latest/" --delete
